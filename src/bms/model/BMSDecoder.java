@@ -1,9 +1,9 @@
 package bms.model;
 
 import java.io.*;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
@@ -18,6 +18,78 @@ import static bms.model.DecodeLog.State.*;
  * @author exch
  */
 public class BMSDecoder extends ChartDecoder {
+
+	private static final Charset CHARSET_MS932 = Charset.forName("MS932");
+	private static final Charset CHARSET_EUC_KR = Charset.forName("EUC-KR");
+	private static final Charset CHARSET_UTF8 = java.nio.charset.StandardCharsets.UTF_8;
+
+	/**
+	 * Detect the charset of a BMS file from its raw bytes.
+	 * Checks for UTF-8 BOM, then validates as UTF-8, then distinguishes
+	 * EUC-KR from Shift-JIS by byte pattern analysis.
+	 */
+	private static Charset detectCharset(byte[] data) {
+		// UTF-8 BOM
+		if (data.length >= 3 && (data[0] & 0xFF) == 0xEF && (data[1] & 0xFF) == 0xBB && (data[2] & 0xFF) == 0xBF) {
+			return CHARSET_UTF8;
+		}
+
+		// Try UTF-8 validation — if all multi-byte sequences are valid UTF-8, use it
+		boolean hasHighBytes = false;
+		boolean validUtf8 = true;
+		int i = 0;
+		while (i < data.length) {
+			int b = data[i] & 0xFF;
+			if (b < 0x80) {
+				i++;
+				continue;
+			}
+			hasHighBytes = true;
+			int seqLen;
+			if ((b & 0xE0) == 0xC0) seqLen = 2;
+			else if ((b & 0xF0) == 0xE0) seqLen = 3;
+			else if ((b & 0xF8) == 0xF0) seqLen = 4;
+			else { validUtf8 = false; break; }
+
+			if (i + seqLen > data.length) { validUtf8 = false; break; }
+			for (int j = 1; j < seqLen; j++) {
+				if ((data[i + j] & 0xC0) != 0x80) { validUtf8 = false; break; }
+			}
+			if (!validUtf8) break;
+			i += seqLen;
+		}
+		if (hasHighBytes && validUtf8) {
+			return CHARSET_UTF8;
+		}
+
+		// Distinguish EUC-KR from Shift-JIS by scoring byte patterns.
+		// EUC-KR: lead byte 0xA1-0xFE, trail byte 0xA1-0xFE
+		// Shift-JIS: lead byte 0x81-0x9F or 0xE0-0xFC, trail byte 0x40-0x7E or 0x80-0xFC
+		int eucKrScore = 0;
+		int sjisScore = 0;
+		for (i = 0; i < data.length - 1; i++) {
+			int b1 = data[i] & 0xFF;
+			int b2 = data[i + 1] & 0xFF;
+			if (b1 < 0x80) continue;
+
+			boolean isEucKr = b1 >= 0xA1 && b1 <= 0xFE && b2 >= 0xA1 && b2 <= 0xFE;
+			boolean isSjis = ((b1 >= 0x81 && b1 <= 0x9F) || (b1 >= 0xE0 && b1 <= 0xFC))
+					&& ((b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0x80 && b2 <= 0xFC));
+
+			if (isEucKr && !isSjis) eucKrScore++;
+			else if (isSjis && !isEucKr) sjisScore++;
+			// When both match, check for Shift-JIS half-width katakana (0xA1-0xDF single byte)
+			// which is very common in Japanese BMS files
+			else if (b1 >= 0xA1 && b1 <= 0xDF && b2 < 0x80) sjisScore++;
+
+			if (isEucKr || isSjis) i++; // skip trail byte
+		}
+
+		if (eucKrScore > sjisScore && eucKrScore > 0) {
+			return CHARSET_EUC_KR;
+		}
+		return CHARSET_MS932;
+	}
 
 	final List<String> wavlist = new ArrayList<String>(62 * 62);
 	private final int[] wm = new int[62 * 62];
@@ -62,6 +134,7 @@ public class BMSDecoder extends ChartDecoder {
 	}
 
 
+	@SuppressWarnings("unchecked")
 	private final List<String>[] lines = new List[1000];
 
 	private final Map<Integer, Double> scrolltable = new TreeMap<Integer, Double>();
@@ -90,6 +163,7 @@ public class BMSDecoder extends ChartDecoder {
 	 * @param data
 	 * @return
 	 */
+	@SuppressWarnings("unchecked")
 	private BMSModel decode(Path path, byte[] data, boolean ispms, int[] selectedRandom) {
 		log.clear();
 		final long time = System.currentTimeMillis();
@@ -109,9 +183,10 @@ public class BMSDecoder extends ChartDecoder {
 
 		int maxsec = 0;
 		// BMS読み込み、ハッシュ値取得
-		try (BufferedReader br = new BufferedReader(new InputStreamReader(
-				new DigestInputStream(new DigestInputStream(new ByteArrayInputStream(data), md5digest), sha256digest),
-				"MS932"));) {
+		md5digest.update(data);
+		sha256digest.update(data);
+		Charset detectedCharset = detectCharset(data);
+		try (BufferedReader br = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(data), detectedCharset))) {
 			model.setMode(ispms ? Mode.POPN_9K : Mode.BEAT_5K);
 			// Logger.getGlobal().info(
 			// "BMSデータ読み込み時間(ms) :" + (System.currentTimeMillis() - time));
@@ -332,12 +407,20 @@ public class BMSDecoder extends ChartDecoder {
 
 			final TreeMap<Double, TimeLineCache> timelines = new TreeMap<Double, TimeLineCache>();
 			final List<LongNote>[] lnlist = new List[model.getMode().key];
+			final List<TimeLine>[] laneHistory = new List[model.getMode().key];
+			for (int lane = 0; lane < laneHistory.length; lane++) {
+				laneHistory[lane] = new ArrayList<TimeLine>(16);
+			}
+			final IntervalCoverage[] completedCoverage = new IntervalCoverage[model.getMode().key];
+			for (int lane = 0; lane < completedCoverage.length; lane++) {
+				completedCoverage[lane] = new IntervalCoverage();
+			}
 			LongNote[] lnendstatus = new LongNote[model.getMode().key];
 			final TimeLine basetl = new TimeLine(0, 0, model.getMode().key);
 			basetl.setBPM(model.getBpm());
 			timelines.put(0.0, new TimeLineCache(0.0, basetl));
 			for (Section section : sections) {
-				section.makeTimeLines(wm, bm, timelines, lnlist, lnendstatus);
+				section.makeTimeLines(wm, bm, timelines, lnlist, completedCoverage, laneHistory, lnendstatus);
 			}
 			// Logger.getGlobal().info(
 			// "Section生成時間(ms) :" + (System.currentTimeMillis() - time));
